@@ -1,0 +1,10 @@
+node_modules
+.output
+.wxt
+*.zip
+.env*
+!.env.example
+
+# benchmark outputs
+bench/results/
+bench/local-media/
