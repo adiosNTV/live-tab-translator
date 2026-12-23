@@ -1,6 +1,6 @@
 # Planning: Live Tab Translator
 
-_Date: 2026-12-23 · Companion to `PRD.md` and `RESEARCH.md`_
+_Date: 2026-12-23. Companion to `PRD.md` and `RESEARCH.md`._
 
 ## 1. Architecture
 
@@ -25,17 +25,21 @@ _Date: 2026-12-23 · Companion to `PRD.md` and `RESEARCH.md`_
 ```
 
 ### Components
+
 | Component | Responsibility |
 |---|---|
-| `background` (service worker) | Owns session state; gets the stream ID; creates/closes the offscreen doc; injects the overlay with `scripting.executeScript`; relays captions; sets the badge. |
-| `offscreen` | Audio pipeline + engine adapter. Long-lived; the WebSocket lives here, because the service worker can be suspended. |
-| `audio-worklet` | Downsamples to 16 kHz mono PCM16 and emits 3,200-byte (100 ms) chunks. |
-| `engines/*` | `GeminiTranslateEngine`, `GeminiContextEngine`, later `OnDeviceEngine`. One interface. |
-| `content/overlay` | Caption UI in a closed shadow root; drag/scale with pointer events + CSS `transform`; fullscreen handling. |
-| `popup` / `options` | Controls and settings. |
-| `storage` | `chrome.storage.sync`: settings, style, position/scale. `chrome.storage.local`: API key. |
+| `background` service worker | Owns session state. Gets the stream ID. Creates and closes the offscreen document. Injects the overlay with `scripting.executeScript`. Relays captions and sets the badge. |
+| `offscreen` | Runs the audio pipeline and the engine adapter. The WebSocket lives here because the browser can suspend the service worker. |
+| `audio-worklet` | Downsamples to 16 kHz mono PCM16 and emits 3,200-byte chunks of 100 ms. |
+| `engines/*` | `GeminiTranslateEngine`, `GeminiContextEngine`, and later `OnDeviceEngine`, all behind one interface. |
+| `content/overlay` | Caption UI in a closed shadow root. Drag and scale use pointer events and CSS `transform`. Handles fullscreen. |
+| `popup` and `options` | Controls and settings. |
+| `storage` | `chrome.storage.sync` holds settings, style, position and scale. `chrome.storage.local` holds the API key. |
 
-### Engine interface (the only abstraction we add)
+### Engine interface
+
+This is the only abstraction the project adds.
+
 ```ts
 interface Engine {
   start(opts: { targetLang: string; context?: string }): Promise<void>;
@@ -46,8 +50,9 @@ interface Engine {
 }
 ```
 
-### Progressive context (Context mode)
-Primary design: **one long-lived Gemini Live session** (`gemini-4-live`, text output). A Live session keeps everything it has heard in its context, so it "understands step by step" for free: no extra requests, no extra latency.
+### Progressive context in Context mode
+
+The main design is one long-lived Gemini Live session on `gemini-4-live` with text output. A Live session keeps everything it has heard in its context. Context builds up with no extra requests and no extra latency.
 
 ```
  metadata seed ─▶ [ Gemini Live session: audio in ─▶ translated text out ]
@@ -59,83 +64,94 @@ Primary design: **one long-lived Gemini Live session** (`gemini-4-live`, text ou
 ```
 
 - System instruction: "You are a live subtitle translator. Translate to {target}. Use everything said so far to resolve meaning, names and tone. Keep names/terms consistent with your memory. Output only the subtitle text."
-- Memory refresh: a short text turn asks the model for its memory as JSON. It is stored in the offscreen doc and used only to seed reconnects. **Verify in M0** that a text turn mid-session doesn't interrupt the audio translation. If it does, generate the memory with a separate Flash call instead.
-- **Fallback design (if the Live session can't stream text translation well):** a cascade. Live Translate's `inputAudioTranscription` (source text) feeds Gemini Flash, which translates each phrase with a prompt of metadata + memory + the last N source/translation pairs. More control, but one request per phrase hits the free-tier RPM limit (Flash free RPM unverified). Throttle to phrase boundaries.
+- Memory refresh: a short text turn asks the model for its memory as JSON. The offscreen document stores it and uses it only to seed reconnects. M0 must check that a text turn mid-session doesn't interrupt the audio translation. If it does, a separate Flash call generates the memory instead.
+- Fallback design, if the Live session can't stream text translation well: a cascade. Live Translate's `inputAudioTranscription` gives the source text. Gemini Flash translates each phrase with a prompt of metadata, memory and the last N source and translation pairs. This gives more control. One request per phrase hits the free-tier requests-per-minute limit, and the Flash free limit is unverified. Requests would be throttled to phrase boundaries.
 
 ### Key decisions
+
 | Decision | Choice | Why |
 |---|---|---|
-| Framework | **WXT** (Vite-based MV3 framework) + TypeScript, vanilla DOM for the overlay | Handles manifest, HMR, Chrome+Edge builds. The overlay is too small to need React. (Check the current WXT docs at setup.) |
-| Where the WebSocket lives | Offscreen document | Survives service-worker suspension; already holds the audio |
-| Overlay isolation | Shadow DOM + `all: initial` | Host page CSS can't leak in |
-| Drag/scale | Pointer events + `transform: translate() scale()` | No layout thrash; FR-12/13 |
-| 2-line limit | Fixed box height = 2 × line-height, `overflow: hidden`, text anchored to the bottom | Always shows the *newest* text (CSS `line-clamp` would keep the oldest) |
-| Fullscreen | Listen to `fullscreenchange`; re-parent the host into `document.fullscreenElement` (fallback: popover top layer) | FR-15 |
-| Silence/keep-alive | Keep streaming audio chunks, including silence | Avoids the 120 s inactivity close |
-| Long sessions | Handle GoAway → open a new session before the old one drops, swap seamlessly | Livestreams (G5) |
-| API key | Stored in `chrome.storage.local`; used directly from the offscreen doc | Personal project; ephemeral tokens need a server |
+| Framework | WXT, a Vite-based MV3 framework, with TypeScript. Vanilla DOM for the overlay. | WXT handles the manifest, hot reload, and Chrome and Edge builds. The overlay is too small to need React. Check the current WXT docs at setup. |
+| Where the WebSocket lives | Offscreen document | It survives service worker suspension and already holds the audio. |
+| Overlay isolation | Shadow DOM with `all: initial` | Host page CSS can't leak in. |
+| Drag and scale | Pointer events with `transform: translate() scale()` | No layout thrash. Covers FR-12 and FR-13. |
+| 2-line limit | Fixed box height of 2 line-heights, `overflow: hidden`, text anchored to the bottom | The box always shows the newest text. CSS `line-clamp` would keep the oldest. |
+| Fullscreen | Listen to `fullscreenchange` and re-parent the host into `document.fullscreenElement`. The popover top layer is the fallback. | Covers FR-15. |
+| Silence and keep-alive | Keep streaming audio chunks, including silence | The server closes a session after 120 s with no input. |
+| Long sessions | On GoAway, open a new session before the old one drops and swap them | Needed for livestreams, goal G5. |
+| API key | Stored in `chrome.storage.local` and used directly from the offscreen document | Personal project. Ephemeral tokens need a server. |
 
 ## 2. Milestones
 
-### M0: Spike (1–2 days). Prove the risky parts first
-- [ ] Minimal extension: capture tab audio in the offscreen doc, keep it audible.
-- [ ] Stream PCM16 to `gemini-4-live-translate`; log `inputAudioTranscription`/`outputAudioTranscription` to the console.
-- [ ] Measure latency on 5 clips (EN→VI, VI→EN): record p50/p90.
-- [ ] Check whether output transcription arrives incrementally (live partials) or per turn.
-- [ ] Same clips via `gemini-4-live` with TEXT output + a context system prompt: compare naturalness and latency.
-- [ ] Progressive-context check: on a 10-min clip, do names/terms stay consistent and does accuracy improve over time compared with the start? Does a mid-session text turn (memory request) disturb the stream?
-- [ ] Decide the default engine for M1 from these results (Context mode preferred if p90 ≤ 2.5 s).
-- [ ] Overlay fullscreen test: YouTube, Twitch, plain `<video>`, Netflix.
+### M0: spike, 1 to 2 days
+
+The spike tests the risky parts first.
+
+- [ ] Minimal extension: capture tab audio in the offscreen document and keep it audible.
+- [ ] Stream PCM16 to `gemini-4-live-translate` and log `inputAudioTranscription` and `outputAudioTranscription` to the console.
+- [ ] Measure latency on 5 clips, English to Vietnamese and Vietnamese to English. Record p50 and p90.
+- [ ] Check whether output transcription arrives word by word or once per turn.
+- [ ] Run the same clips through `gemini-4-live` with text output and a context system prompt. Compare naturalness and latency.
+- [ ] Progressive context check on a 10-minute clip: do names and terms stay consistent, and does accuracy improve over time? Does a mid-session memory request disturb the stream?
+- [ ] Pick the default engine for M1 from these results. Context mode wins if its p90 is at most 2.5 s.
+- [ ] Test the fullscreen overlay on YouTube, Twitch, a plain `<video>` and Netflix.
 - [ ] Check DRM audio capture on Netflix.
-- **Exit:** latency ≤2.5 s p90 and readable captions. Otherwise revisit the engine choice before M1.
+- **Exit condition.** Latency p90 at most 2.5 s and readable captions. Otherwise, revisit the engine choice before M1.
 
-### M1: MVP (3–5 days)
-- [ ] WXT project, manifest (permissions per NFR-6), Chrome + Edge builds.
-- [ ] Popup: Start/Stop, target language dropdown, status.
-- [ ] Options: API key + Test button.
-- [ ] Offscreen audio pipeline + the engine M0 picked as default (`GeminiContextEngine` with progressive context, or `GeminiTranslateEngine`).
-- [ ] Overlay: default style, 2 lines, live partials, clear on silence.
-- [ ] Drag + scale + global persistence.
-- [ ] Fullscreen support (technique chosen in M0).
-- [ ] Badge + basic error states (no key / invalid key / uncapturable tab).
+### M1: MVP, 3 to 5 days
 
-### M2: Robustness & livestreams (2–3 days)
-- [ ] GoAway handling + seamless reconnect; network loss retry with backoff.
+- [ ] WXT project, manifest with the NFR-6 permissions, and Chrome and Edge builds.
+- [ ] Popup with Start and Stop, the target language dropdown, and status.
+- [ ] Options page with the API key and a Test button.
+- [ ] Offscreen audio pipeline with the default engine from M0, either `GeminiContextEngine` with progressive context or `GeminiTranslateEngine`.
+- [ ] Overlay with the default style, 2 lines, live partial text, and clearing on silence.
+- [ ] Drag, scale, and saving both for all sites.
+- [ ] Fullscreen support with the technique chosen in M0.
+- [ ] Badge and basic error states for no key, invalid key and a tab that can't be captured.
+
+### M2: robustness and livestreams, 2 to 3 days
+
+- [ ] GoAway handling with a seamless reconnect, and retry with backoff when the network drops.
 - [ ] Target language change mid-session.
-- [ ] Quota-exceeded handling and messaging.
-- [ ] Clean teardown on tab close, navigation and Stop (no orphan offscreen docs or sockets).
-- [ ] 3-hour soak test (memory per NFR-4).
+- [ ] Handling and messages for an exceeded quota.
+- [ ] Clean teardown on tab close, navigation and Stop, with no orphan offscreen documents or sockets.
+- [ ] A 3-hour soak test that checks memory against NFR-4.
 
-### M3: Context mode + style settings (2–3 days)
-- [ ] Finish the second engine (whichever M0 did not make default), so both are selectable.
-- [ ] Context memory: periodic refresh, carried into reconnects with the last ~10 lines; metadata seed from the content script (title, meta description, `og:` tags, channel name); optional glossary.
-- [ ] Options: style settings with live preview + reset.
+### M3: Context mode and style settings, 2 to 3 days
 
-### M4: On-device mode (experimental, 3–5 days)
-- [ ] Feature-detect Prompt API audio / Translator API. Hide the mode when unavailable (Edge, weak GPU).
-- [ ] Path A: Prompt API audio chunks (VAD-gated ~3 s) → translated text.
-- [ ] Path B (if A is poor at Vietnamese): PhoWhisper/Whisper via transformers.js in a worker → Translator API.
-- [ ] Model download progress UI.
+- [ ] Finish the second engine, whichever one M0 did not pick as default, so the user can choose either.
+- [ ] Context memory: periodic refresh, carried into reconnects with the last 10 lines or so. The content script supplies the metadata seed: title, meta description, `og:` tags and channel name. Optional glossary.
+- [ ] Options page with style settings, a live preview and a reset button.
 
-**Total:** ~2–3 weeks of part-time work.
+### M4: on-device mode, experimental, 3 to 5 days
+
+- [ ] Detect support for Prompt API audio and the Translator API. Hide the mode when they are unavailable, as on Edge or a weak GPU.
+- [ ] Path A: the Prompt API takes audio chunks of about 3 s, cut by voice activity detection, and returns translated text.
+- [ ] Path B, if path A handles Vietnamese poorly: PhoWhisper or Whisper through transformers.js in a worker, followed by the Translator API.
+- [ ] A progress UI for the model download.
+
+**Total.** About 2 to 3 weeks of part-time work.
 
 ## 3. Test plan
+
 | Area | How |
 |---|---|
-| Audio pipeline | Unit-test the downsampler/chunker (sample counts, PCM16 range) with a synthetic sine buffer. |
-| Engine adapter | Mock WebSocket server replays recorded Gemini messages; check caption events and reconnect logic. |
-| Overlay | Playwright with the extension loaded: drag bounds, scale clamp, persistence, 2-line newest-text behavior, fullscreen re-attach. |
-| Manual matrix | Sites × {windowed, fullscreen} × {EN→VI, VI→EN}: YouTube, Twitch live, plain `<video>`, Netflix, a podcast page. |
-| Soak | 3-hour livestream: reconnect count, max caption gap, memory. |
+| Audio pipeline | Unit-test the downsampler and chunker with a synthetic sine buffer. Check sample counts and the PCM16 range. |
+| Engine adapter | A mock WebSocket server replays recorded Gemini messages. Check caption events and reconnect logic. |
+| Overlay | Playwright with the extension loaded. Check drag bounds, the scale clamp, saved position, the 2-line newest-text behavior and fullscreen re-attach. |
+| Manual matrix | Each site in windowed and fullscreen mode, in both language directions: YouTube, a live Twitch stream, a plain `<video>`, Netflix and a podcast page. |
+| Soak | A 3-hour livestream. Record the reconnect count, the longest caption gap and memory use. |
 
 ## 4. Edge cases to handle
-- `chrome://`, Chrome Web Store and PDF viewer tabs can't be captured or injected. Show an error.
-- The tab is muted by the user. Capture still receives audio? (verify in M0)
-- Audio with no speech (music) should not send garbage captions. Rely on the engine and clear on silence.
-- Mixed-language speech: auto-detect may flip. Accept it in v1.
-- The page goes fullscreen before the overlay is injected.
-- Viewport resize: re-clamp the overlay position (stored as %).
-- Two Start presses / starting on a second tab: stop the first session (single-session rule).
 
-## 5. Definition of done (v1 = M1 + M2 + M3)
-All PRD FR-1…FR-19 met (FR-5 on-device excluded until M4), NFR-1/2/4 measured, and the manual matrix passes on Chrome and Edge.
+- The extension can't capture or inject into `chrome://` pages, the Chrome Web Store or the PDF viewer. It shows an error.
+- The user has muted the tab. M0 must check whether capture still receives audio.
+- Audio with no speech, such as music, should not produce garbage captions. The engine handles this, and the overlay clears on silence.
+- Speech that mixes languages can flip the detected language. v1 accepts this.
+- The page goes fullscreen before the overlay is injected.
+- The viewport resizes. The overlay position, stored as a fraction of the viewport, gets clamped again.
+- The user presses Start twice, or starts on a second tab. Only one session runs, so the first one stops.
+
+## 5. Definition of done
+
+v1 is M1, M2 and M3. It is done when the extension meets PRD FR-1 to FR-19, with the on-device engine in FR-5 excluded until M4. NFR-1, NFR-2 and NFR-4 are measured, and the manual matrix passes on Chrome and Edge.
